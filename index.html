@@ -412,7 +412,9 @@ td{font-variant-numeric:tabular-nums}
 </style>
 <footer class="foot"><div class="wrap">Original practice questions in National Science Bowl® format. Not official NSB material. <span id="footn"></span></div></footer>
 
-<script src="peerjs.min.js"></script>
+<script src="mqtt.min.js"></script>
+<script>window.mqtt||document.write('<script src="https://cdn.jsdelivr.net/npm/mqtt@5.17.0/dist/mqtt.min.js"><\/script>')</script>
+<script>window.mqtt||document.write('<script src="https://unpkg.com/mqtt@5.17.0/dist/mqtt.min.js"><\/script>')</script>
 <script>
 {
 'use strict';
@@ -851,52 +853,67 @@ $('#mp-local').onclick=async()=>{if(MP.mode)await MP.exit();mpSave();MP.teams=te
   const list=(id,t)=>{const a=$('#'+id).value.split(',').map(x=>clean(x)).filter(Boolean).slice(0,4);return(a.length?a:[1,2,3,4].map(i=>'Player '+(t?i+4:i))).map((nm,i)=>({id:'L'+t+i,name:nm,team:t,key:MPKEYS[t][i]}))};
   MP.seats=[...list('mp-pa',0),...list('mp-pb',1)];MP.mode='local';MP.enter();status('Same-screen game ready. Press Start, then buzz with the player keys.')};
 $('#mp-team').onclick=e=>{const b=e.target.closest('button');if(!b)return;MP.me.team=+b.dataset.v;$$('#mp-team button').forEach(x=>x.setAttribute('aria-pressed',String(x===b)));mpSave()};
-/* Direct-connection rooms for the standalone website (PeerJS). Inert unless PeerJS is loaded: the Claude artifact never loads it.
-   The host's browser is the hub: each player sends it their state, and it sends everyone the whole room. Same calls as a Claude named room. */
-const PNET={pn:true,join(code,host){return new Promise((res,rej)=>{const P=window.Peer;let done=false;
-  const peer=host?new P('sbbr-'+code,{debug:0}):new P({debug:0});
-  const fin=(ok,v)=>{if(done)return;done=true;clearTimeout(to);if(ok)res(v);else{try{peer.destroy()}catch(e){}rej(v)}};
-  const to=setTimeout(()=>fin(false,{code:'upstream_error',message:'timeout'}),15000);
-  peer.on('error',e=>{const t=e&&e.type||'';const v={code:t==='unavailable-id'?'taken':t==='peer-unavailable'?'no_host':t==='browser-incompatible'?'not_supported':'upstream_error',message:t};if(!done)fin(false,v);else if(peer.__room)peer.__room.__fail(v)});
-  peer.on('open',myId=>{if(host){const R=PNET.room(peer,myId,null);peer.on('connection',c=>R.__add(c));fin(true,R)}
-    else{const c=peer.connect('sbbr-'+code,{reliable:true,serialization:'json'});c.on('open',()=>fin(true,PNET.room(peer,myId,c)));c.on('error',()=>fin(false,{code:'no_host'}))}});
-  peer.on('disconnected',()=>{try{if(!peer.destroyed)peer.reconnect()}catch(e){}})})},
- room(peer,myId,hostConn){const isHost=!hostConn;const list=new Map(),conns=new Map(),subs=new Set();let mine={},cur=Object.freeze([]),prev=new Map(),failed=false,bT=0,sT=0,qd=false;
+/* Relay rooms for the standalone website (MQTT over secure WebSockets). Inert unless mqtt.js is loaded: the Claude artifact never loads it.
+   Every device connects to up to three free public relays at once and sends to all of them; receivers drop duplicates, so one relay
+   going down does not break a game. Same calls as a Claude named room. */
+const MNET={pn:true,
+ brokers:[['wss://broker.emqx.io:8084/mqtt',{}],['wss://public.cloud.shiftr.io',{username:'public',password:'public'}],['wss://broker.hivemq.com:8884/mqtt',{}]],
+ rid:()=>Math.random().toString(36).slice(2,10)+Math.random().toString(36).slice(2,6),
+ join(code,host,step){step=step||(()=>{});return new Promise((res,rej)=>{
+  const base='sbbr7q/'+code,me=MNET.rid(),cls=[];let done=false,R=null,findT=0;
+  const fin=(ok,v)=>{if(done)return;done=true;clearTimeout(to);clearTimeout(findT);if(ok)res(v);else{try{R&&R.__kill()}catch(e){}for(const c of cls)try{c.end(true)}catch(e){}rej(v)}};
+  const to=setTimeout(()=>fin(false,{code:'svc_timeout'}),12000);
+  step('svc');
+  R=MNET.room(base,me,cls,!!host);
+  for(const [url,o] of MNET.brokers){let c;try{c=window.mqtt.connect(url,{...o,clientId:'sb'+MNET.rid(),keepalive:30,reconnectPeriod:3000,connectTimeout:10000,clean:true,
+      will:{topic:base+'/p/'+me,payload:JSON.stringify({s:9e15,left:1}),qos:0,retain:false}})}catch(e){continue}
+    cls.push(c);
+    c.on('connect',()=>{c.subscribe(base+'/p/+',{qos:0},()=>{R.__sendNow(c)});if(!done&&!findT){clearTimeout(to);step('find');
+        if(host)findT=setTimeout(()=>{if(R.__hostSeen())fin(false,{code:'taken'});else fin(true,R)},2600);
+        else{findT=setTimeout(()=>fin(false,{code:'no_host'}),7000);R.__onHost=()=>fin(true,R)}}});
+    c.on('message',(t,m)=>R.__msg(t,m));c.on('error',()=>{})}
+  if(!cls.length)fin(false,{code:'not_supported'})})},
+ room(base,myId,cls,isHost){const list=new Map(),seen=new Map(),seqs=new Map(),subs=new Set(),hostIds=new Set();let mine={},cur=Object.freeze([]),prev=new Map(),dead=false,seq=0,sT=0,qd=false;
   const mk=(id,v)=>Object.freeze({peer:id,by:null,isMe:id===myId,sameTab:id===myId,kind:'viewer',guest:false,presence:v.p,updatedAt:v.u});
   const notify=()=>{if(qd)return;qd=true;queueMicrotask(()=>{qd=false;const next=new Map(),j=[],u=[],l=[];
     for(const [id,v] of list){const o=prev.get(id);const n=o&&o.presence===v.p?o:mk(id,v);next.set(id,n);if(!o)j.push(n);else if(n!==o)u.push(n)}
     for(const [id,o] of prev)if(!next.has(id))l.push(o);prev=next;cur=Object.freeze([...next.values()]);
     if(j.length||u.length||l.length)for(const s of subs)try{s.fn({peers:cur,joined:j,left:l,updated:u})}catch(e){console.error(e)}})};
-  const rosterNow=()=>[...list].map(([id,v])=>[id,v.p,v.u]);
-  const bcast=()=>{if(bT)return;bT=setTimeout(()=>{bT=0;const msg={t:'r',l:rosterNow()};for(const c of conns.values())try{c.send(msg)}catch(e){}},30)};
-  const R={name:'direct',pn:true,
-   presence(patch){if(failed)return Promise.reject({code:'upstream_error'});const m={...mine};for(const k in patch){if(patch[k]===null)delete m[k];else m[k]=patch[k]}mine=m;
-     list.set(myId,{p:mine,u:Date.now()});notify();
-     if(isHost)bcast();else if(!sT)sT=setTimeout(()=>{sT=0;try{hostConn.send({t:'p',p:mine})}catch(e){}},25);return Promise.resolve()},
+  const payload=()=>JSON.stringify({s:++seq,p:mine});
+  const sendAll=()=>{const pl=payload();for(const c of cls)if(c.connected)try{c.publish(base+'/p/'+myId,pl,{qos:0})}catch(e){}};
+  const hb=setInterval(()=>{if(!dead)sendAll()},2500);
+  const sweep=setInterval(()=>{const now=Date.now();let ch=false;for(const [id,t] of seen)if(now-t>9000){seen.delete(id);if(list.delete(id))ch=true}if(ch)notify()},2000);
+  const R={name:'relay',pn:true,__onHost:null,
+   presence(patch){if(dead)return Promise.reject({code:'upstream_error'});const m={...mine};for(const k in patch){if(patch[k]===null)delete m[k];else m[k]=patch[k]}mine=m;
+     list.set(myId,{p:mine,u:Date.now()});notify();if(!sT)sT=setTimeout(()=>{sT=0;sendAll()},50);return Promise.resolve()},
    peers(){return cur},
    onPeers(fn,err){const s={fn,err};subs.add(s);queueMicrotask(()=>{if(subs.has(s))try{fn({peers:cur,joined:cur,left:[],updated:[]})}catch(e){console.error(e)}});return()=>subs.delete(s)},
-   connected(){return !failed&&!peer.destroyed},
-   leave(){failed=true;subs.clear();try{for(const c of conns.values())c.close();if(hostConn)hostConn.close()}catch(e){}try{peer.destroy()}catch(e){}return Promise.resolve()},
-   __fail(e){if(failed)return;failed=true;const ss=[...subs];subs.clear();for(const s of ss)if(s.err)try{s.err(e)}catch(_){}},
-   __add(c){c.on('open',()=>{conns.set(c.peer,c);try{c.send({t:'r',l:rosterNow()})}catch(e){}});
-     c.on('data',d=>{if(d&&d.t==='p'&&d.p&&typeof d.p==='object'&&!Array.isArray(d.p)&&JSON.stringify(d.p).length<6000){const P={...d.p};delete P.h;delete P.g;list.set(c.peer,{p:P,u:Date.now()});notify();bcast()}});
-     const gone=()=>{if(!conns.has(c.peer)&&!list.has(c.peer))return;conns.delete(c.peer);list.delete(c.peer);notify();bcast()};c.on('close',gone);c.on('error',gone)}};
-  peer.__room=R;list.set(myId,{p:mine,u:Date.now()});cur=Object.freeze([mk(myId,list.get(myId))]);prev=new Map([[myId,cur[0]]]);
-  if(!isHost){hostConn.on('data',d=>{if(!d||d.t!=='r'||!Array.isArray(d.l))return;const seen=new Set();
-      for(const e of d.l){if(!Array.isArray(e)||typeof e[0]!=='string')continue;const [id,p,u]=e;seen.add(id);if(id===myId)continue;const o=list.get(id);
-        if(!o||JSON.stringify(o.p)!==JSON.stringify(p))list.set(id,{p:p&&typeof p==='object'?p:{},u:+u||Date.now()})}
-      for(const id of [...list.keys()])if(id!==myId&&!seen.has(id))list.delete(id);notify()});
-    const lost=()=>R.__fail({code:'upstream_error',message:'host left'});hostConn.on('close',lost);hostConn.on('error',lost)}
+   connected(){return !dead&&cls.some(c=>c.connected)},
+   leave(){if(dead)return Promise.resolve();const pl=JSON.stringify({s:++seq,left:1});for(const c of cls)if(c.connected)try{c.publish(base+'/p/'+myId,pl,{qos:0})}catch(e){}
+     R.__kill();setTimeout(()=>{for(const c of cls)try{c.end(true)}catch(e){}},300);return Promise.resolve()},
+   __kill(){dead=true;clearInterval(hb);clearInterval(sweep);clearTimeout(sT);subs.clear()},
+   __sendNow(c){if(!dead&&c.connected)try{c.publish(base+'/p/'+myId,payload(),{qos:0})}catch(e){}},
+   __hostSeen(){for(const id of hostIds)if(list.has(id))return true;return false},
+   __msg(t,m){if(dead)return;const id=String(t).split('/').pop();if(!id||id===myId||id.length>24)return;let d;try{d=JSON.parse(String(m))}catch(e){return}
+     if(!d||typeof d!=='object'||typeof d.s!=='number')return;if(d.s<=(seqs.get(id)||0))return;seqs.set(id,d.s);
+     if(d.left){seen.delete(id);hostIds.delete(id);if(list.delete(id))notify();return}
+     seen.set(id,Date.now());let p=d.p&&typeof d.p==='object'&&!Array.isArray(d.p)?d.p:{};if(String(m).length>8000)return;
+     if(p.h===1)hostIds.add(id);if(isHost&&(p.h!==undefined||p.g!==undefined)){p={...p};delete p.h;delete p.g}
+     const o=list.get(id);if(!o&&!sT)sT=setTimeout(()=>{sT=0;sendAll()},40);if(!o||JSON.stringify(o.p)!==JSON.stringify(p)){list.set(id,{p,u:Date.now()});notify()}
+     if(p.h===1&&R.__onHost){const f=R.__onHost;R.__onHost=null;f()}}};
+  list.set(myId,{p:mine,u:Date.now()});cur=Object.freeze([mk(myId,list.get(myId))]);prev=new Map([[myId,cur[0]]]);
   return R}};
-const STANDALONE=!(window.claude&&typeof window.claude.use==='function')&&typeof window.Peer==='function';
-MP.getRoom=async()=>{if(MP.room)return MP.room;if(STANDALONE){MP.room=PNET;return PNET}if(!(window.claude&&typeof window.claude.use==='function'))return null;try{MP.room=await window.claude.use('room')}catch(e){MP.room=null}return MP.room};
+const STANDALONE=!(window.claude&&typeof window.claude.use==='function')&&!!(window.mqtt&&typeof window.mqtt.connect==='function');
+MP.getRoom=async()=>{if(MP.room)return MP.room;if(STANDALONE){MP.room=MNET;return MNET}if(!(window.claude&&typeof window.claude.use==='function'))return null;try{MP.room=await window.claude.use('room')}catch(e){MP.room=null}return MP.room};
 MP.fail=e=>{MP.exit(e&&e.message==='host left'?'The host closed the room or lost connection. Same-screen play still works.':'The room connection ended'+(e&&e.code?' ('+e.code+')':'')+'. Same-screen play still works.')};
 MP.join=async(code,host)=>{const room=await MP.getRoom();if(!room){status('Online rooms cannot connect in this view.');return false}
   if(MP.mode)await MP.exit();mpSave();MP.me.name=clean($('#mp-name').value)||(host?'Host':'Player');MP.code=code;
   ['mp-host','mp-join'].forEach(id=>$('#'+id).disabled=true);status(host?'Opening the room…':'Joining room '+code.toUpperCase()+'…');
-  let nr;try{nr=await(room.pn?room.join(code,host):room.join('sb-'+code))}catch(e){['mp-host','mp-join'].forEach(id=>$('#'+id).disabled=false);const c=e&&e.code||'';
+  let nr;const t0=Date.now();let stepT=0;const say=m=>{clearInterval(stepT);const up=()=>status(m+' ('+Math.round((Date.now()-t0)/1000)+' s)');up();stepT=setInterval(up,1000)};
+  const stepMsg={svc:'Connecting to the relay servers…',find:host?'Connected. Opening room '+code.toUpperCase()+'…':'Connected. Looking for room '+code.toUpperCase()+'…'};
+  try{nr=await(room.pn?room.join(code,host,k=>say(stepMsg[k]||'Connecting…')):room.join('sb-'+code));clearInterval(stepT)}catch(e){clearInterval(stepT);['mp-host','mp-join'].forEach(id=>$('#'+id).disabled=false);const c=e&&e.code||'';
     if(c==='taken'&&host&&(MP.tries=(MP.tries||0)+1)<4)return MP.join(MP.newCode(),true);MP.tries=0;
-    if(room.pn){status(c==='no_host'?'No open room has the code '+code.toUpperCase()+'. Check the code, and make sure the host still has the page open.':c==='not_supported'?'This browser cannot make direct connections. Try an up-to-date Chrome, Edge, Firefox or Safari.':'Could not '+(host?'open':'reach')+' the room. The connection service did not answer, or this network blocks direct connections. Try again, or try another network.');return false}status('Could not '+(host?'open':'join')+' the room'+(c?' ('+c+')':'')+'. '+(c==='upstream_error'?'The room service did not answer. Try again in a moment.':c==='limit_reached'?'Too many rooms are open on this page. Close other tabs of it and try again.':'Live rooms only let in people who are signed in to Claude and were invited to this page from the Share menu. Opening a public link is not enough.'));return false}
+    if(room.pn){status(c==='no_host'?'No open room has the code '+code.toUpperCase()+'. Check the code, and make sure the host opened the room on this same website (not the Claude artifact) and still has the page open.':c==='not_supported'?'This browser cannot open the connection. Try an up-to-date Chrome, Edge, Firefox or Safari.':c==='svc_timeout'?'Could not reach any of the free relay servers. This network may block them. Try again, or try another network.':'Could not '+(host?'open':'reach')+' the room. Try again.');return false}status('Could not '+(host?'open':'join')+' the room'+(c?' ('+c+')':'')+'. '+(c==='upstream_error'?'The room service did not answer. Try again in a moment.':c==='limit_reached'?'Too many rooms are open on this page. Close other tabs of it and try again.':'Live rooms only let in people who are signed in to Claude and were invited to this page from the Share menu. Opening a public link is not enough.'));return false}
   ['mp-host','mp-join'].forEach(id=>$('#'+id).disabled=false);MP.named=nr;MP.mode=host?'host':'client';MP.seen.clear();MP.last='';
   const tm=MP.me.team===0||MP.me.team===1?MP.me.team:-1;
   nr.presence(host?{h:1,nm:MP.me.name,tm}:{nm:MP.me.name,tm}).catch(()=>{});
@@ -960,7 +977,7 @@ MP.loop=()=>{cancelAnimationFrame(MP.loopT);const f=()=>{if(MP.mode!=='client')r
   ['mp-ta','mp-tb','mp-pa','mp-pb','mp-name'].forEach(id=>$('#'+id).addEventListener('change',mpSave));
   $('#seats').onclick=e=>{const b=e.target.closest('.seat');if(!b)return;const x=MP.seats.find(y=>y.id===b.dataset.id);x&&playerBuzz(x)};
   const hint=$('#mp-onhint');
-  if(STANDALONE){hint.textContent='Ready. Host a room and share its code; friends open this same website and type the code. Devices connect directly, so a few strict school or office networks may block it.';$('#mp-host').disabled=false;$('#mp-join').disabled=false}
+  if(STANDALONE){hint.textContent='Ready. Host a room and share its code; friends open this same website and type the code. Rooms run through free public relay servers, so keep names to first names.';$('#mp-host').disabled=false;$('#mp-join').disabled=false}
   else if(!(window.claude&&typeof window.claude.use==='function'))hint.textContent='Online rooms are not available in this view. Same-screen play works anywhere.';
   else MP.getRoom().then(r=>{if(r){hint.textContent='Ready. Host a room and share its code, or type a code to join. Each friend must be signed in to Claude and invited to this page by email from the Share menu: people who open a public link cannot join live rooms.';$('#mp-host').disabled=false;$('#mp-join').disabled=false}
     else hint.textContent='Online rooms cannot connect for you here. Live rooms only let in people who are signed in to Claude and were invited to this page by email from its Share menu; opening a public link is not enough. Ask the host to invite you, then open the page from that invite. Same-screen play works anywhere.'})}
@@ -977,7 +994,7 @@ fetch('questions.json').then(r=>{if(!r.ok)throw new Error(r.status);return r.jso
   $('#mixbars').innerHTML='<h3>Questions in this bank</h3>'+ORDER.map(k=>`<div class="bar"><span>${CATS[k]}</span><div class="t"><i style="width:${100*cnt[k]/mx}%"></i></div><span class="v">${cnt[k]}</span></div>`).join('');
   if(location.hash==='#packet')makePacket();if(location.hash==='#stats')renderStats();setBtns()})
 .catch(err=>{$('#bankn').textContent='question bank failed to load';status('Could not load the question bank ('+err.message+'). Reload the page to try again.')});
-window.__sb={judge,words,mathc,parseNum,buildTokens,buildChunks,speakTok,G,R,cfg,pool,RT,get BANK(){return BANK}};
+window.__sb={judge,words,mathc,parseNum,buildTokens,buildChunks,speakTok,G,R,cfg,pool,RT,MP,get BANK(){return BANK}};
 }
 </script>
 </body>
